@@ -1,0 +1,622 @@
+
+#include <Arduino.h>
+#include <SPI.h>
+#include <stddef.h>
+#include <string.h>
+
+// ============================================
+// 1. KONFIGURASI PIN ESP32-S3
+// ============================================
+
+#define FLASH_CS    10
+#define FLASH_MOSI  11
+#define FLASH_SCK   12
+#define FLASH_MISO  13
+
+// ============================================
+// 2. KONFIGURASI W25Q32
+// ============================================
+
+#define FLASH_SIZE       (4UL * 1024UL * 1024UL)
+#define PAGE_SIZE        256
+
+#define TEST_ADDRESS     0x000000UL
+
+#define CMD_WRITE_ENABLE 0x06
+#define CMD_READ_STATUS  0x05
+#define CMD_READ_DATA    0x03
+#define CMD_PAGE_PROGRAM 0x02
+#define CMD_JEDEC_ID     0x9F
+
+SPISettings flashSettings(
+  4000000,
+  MSBFIRST,
+  SPI_MODE0
+);
+
+// ============================================
+// 3. STRUKTUR RECORD 32 BYTE
+// ============================================
+
+struct __attribute__((packed)) TestRecord
+{
+  uint8_t magic[4];
+
+  uint8_t version;
+  uint8_t flags;
+
+  uint32_t sequence;
+
+  uint16_t wind_raw_x10;
+
+  uint32_t timestamp_utc;
+
+  uint8_t reserved[14];
+
+  uint16_t crc;
+};
+
+static_assert(
+  sizeof(TestRecord) == 32,
+  "Record size must be 32 bytes"
+);
+
+// ============================================
+// 4. INISIALISASI SPI
+// ============================================
+
+void flashSelect()
+{
+  digitalWrite(FLASH_CS, LOW);
+}
+
+void flashDeselect()
+{
+  digitalWrite(FLASH_CS, HIGH);
+}
+
+// ============================================
+// 5. JEDEC ID
+// ============================================
+
+void readJEDEC(uint8_t *id)
+{
+  SPI.beginTransaction(flashSettings);
+
+  flashSelect();
+
+  SPI.transfer(CMD_JEDEC_ID);
+
+  id[0] = SPI.transfer(0xFF);
+  id[1] = SPI.transfer(0xFF);
+  id[2] = SPI.transfer(0xFF);
+
+  flashDeselect();
+
+  SPI.endTransaction();
+}
+
+// ============================================
+// 6. STATUS REGISTER
+// ============================================
+
+uint8_t readStatus1()
+{
+  SPI.beginTransaction(flashSettings);
+
+  flashSelect();
+
+  SPI.transfer(CMD_READ_STATUS);
+
+  uint8_t status = SPI.transfer(0xFF);
+
+  flashDeselect();
+
+  SPI.endTransaction();
+
+  return status;
+}
+
+// ============================================
+// 7. MENUNGGU FLASH READY
+// ============================================
+
+bool waitFlashReady(uint32_t timeoutMs)
+{
+  uint32_t start = millis();
+
+  while (millis() - start < timeoutMs)
+  {
+    uint8_t status = readStatus1();
+
+    // BUSY = bit 0
+    if ((status & 0x01) == 0)
+    {
+      return true;
+    }
+
+    delay(1);
+  }
+
+  return false;
+}
+
+// ============================================
+// 8. WRITE ENABLE
+// ============================================
+
+bool writeEnable()
+{
+  if (!waitFlashReady(3000))
+  {
+    Serial0.println("ERROR: Flash busy!");
+    return false;
+  }
+
+  SPI.beginTransaction(flashSettings);
+
+  flashSelect();
+
+  SPI.transfer(CMD_WRITE_ENABLE);
+
+  flashDeselect();
+
+  SPI.endTransaction();
+
+  // Periksa WEL, bit 1
+  uint8_t status = readStatus1();
+
+  return (status & 0x02) != 0;
+}
+
+// ============================================
+// 9. READ DATA
+// ============================================
+
+void readFlash(
+  uint32_t address,
+  uint8_t *buffer,
+  uint16_t length
+)
+{
+  SPI.beginTransaction(flashSettings);
+
+  flashSelect();
+
+  SPI.transfer(CMD_READ_DATA);
+
+  SPI.transfer((address >> 16) & 0xFF);
+  SPI.transfer((address >> 8) & 0xFF);
+  SPI.transfer(address & 0xFF);
+
+  for (uint16_t i = 0; i < length; i++)
+  {
+    buffer[i] = SPI.transfer(0xFF);
+  }
+
+  flashDeselect();
+
+  SPI.endTransaction();
+}
+
+// ============================================
+// 10. PAGE PROGRAM
+// ============================================
+
+bool pageProgram(
+  uint32_t address,
+  const uint8_t *data,
+  uint16_t length
+)
+{
+  if (length == 0 || length > PAGE_SIZE)
+  {
+    Serial0.println("ERROR: Invalid program length!");
+    return false;
+  }
+
+  // Mencegah melewati batas page
+  uint16_t pageOffset = address % PAGE_SIZE;
+
+  if (pageOffset + length > PAGE_SIZE)
+  {
+    Serial0.println("ERROR: Page boundary crossed!");
+    return false;
+  }
+
+  if (!writeEnable())
+  {
+    Serial0.println("ERROR: WREN failed!");
+    return false;
+  }
+
+  Serial0.println("WREN: PASS");
+
+  SPI.beginTransaction(flashSettings);
+
+  flashSelect();
+
+  // Page Program command
+  SPI.transfer(CMD_PAGE_PROGRAM);
+
+  SPI.transfer((address >> 16) & 0xFF);
+  SPI.transfer((address >> 8) & 0xFF);
+  SPI.transfer(address & 0xFF);
+
+  for (uint16_t i = 0; i < length; i++)
+  {
+    SPI.transfer(data[i]);
+  }
+
+  flashDeselect();
+
+  SPI.endTransaction();
+
+  Serial0.println("Page Program command sent.");
+
+  // Tunggu proses internal selesai
+  if (!waitFlashReady(5000))
+  {
+    Serial0.println("ERROR: Program timeout!");
+    return false;
+  }
+
+  Serial0.println("Program operation completed.");
+
+  return true;
+}
+
+// ============================================
+// 11. CRC16 MODBUS
+// ============================================
+
+uint16_t calculateCRC(
+  const uint8_t *data,
+  size_t length
+)
+{
+  uint16_t crc = 0xFFFF;
+
+  for (size_t i = 0; i < length; i++)
+  {
+    crc ^= data[i];
+
+    for (uint8_t j = 0; j < 8; j++)
+    {
+      if (crc & 0x0001)
+      {
+        crc >>= 1;
+        crc ^= 0xA001;
+      }
+      else
+      {
+        crc >>= 1;
+      }
+    }
+  }
+
+  return crc;
+}
+
+// ============================================
+// 12. MEMBUAT RECORD PENGUJIAN
+// ============================================
+
+void createTestRecord(TestRecord &record)
+{
+  memset(&record, 0xFF, sizeof(record));
+
+  record.magic[0] = 'W';
+  record.magic[1] = 'N';
+  record.magic[2] = 'D';
+  record.magic[3] = '1';
+
+  record.version = 1;
+
+  // Bit 0 = wind data valid
+  record.flags = 0x01;
+
+  record.sequence = 1;
+
+  // Contoh data: 2.5 m/s
+  record.wind_raw_x10 = 25;
+
+  // Placeholder karena RTC belum dipasang
+  record.timestamp_utc = 0;
+
+  // CRC mencakup 30 byte pertama
+  record.crc = calculateCRC(
+    (const uint8_t *)&record,
+    offsetof(TestRecord, crc)
+  );
+}
+
+// ============================================
+// 13. VALIDASI RECORD
+// ============================================
+
+bool validateRecord(const TestRecord &record)
+{
+  if (
+    record.magic[0] != 'W' ||
+    record.magic[1] != 'N' ||
+    record.magic[2] != 'D' ||
+    record.magic[3] != '1'
+  )
+  {
+    return false;
+  }
+
+  uint16_t calculatedCRC = calculateCRC(
+    (const uint8_t *)&record,
+    offsetof(TestRecord, crc)
+  );
+
+  return calculatedCRC == record.crc;
+}
+
+// ============================================
+// 14. CEK APAKAH FLASH KOSONG
+// ============================================
+
+bool isErased(const uint8_t *data, size_t length)
+{
+  for (size_t i = 0; i < length; i++)
+  {
+    if (data[i] != 0xFF)
+    {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+// ============================================
+// 15. TAMPILKAN RECORD
+// ============================================
+
+void printRecord(const TestRecord &record)
+{
+  Serial0.println();
+
+  Serial0.print("Sequence      : ");
+  Serial0.println(record.sequence);
+
+  Serial0.print("Wind raw x10  : ");
+  Serial0.println(record.wind_raw_x10);
+
+  Serial0.print("Wind speed    : ");
+  Serial0.print(record.wind_raw_x10 / 10.0f, 1);
+  Serial0.println(" m/s");
+
+  Serial0.print("Timestamp     : ");
+  Serial0.println(record.timestamp_utc);
+
+  Serial0.print("CRC stored    : 0x");
+  Serial0.println(record.crc, HEX);
+}
+
+// ============================================
+// 16. SETUP
+// ============================================
+
+void setup()
+{
+  Serial0.begin(115200);
+  delay(1500);
+
+  Serial0.println();
+  Serial0.println("====================================");
+  Serial0.println(" W25Q32 PAGE PROGRAM TEST");
+  Serial0.println(" READ BACK + CRC + PERSISTENCE");
+  Serial0.println("====================================");
+
+  // SPI setup
+  pinMode(FLASH_CS, OUTPUT);
+  digitalWrite(FLASH_CS, HIGH);
+
+  SPI.begin(
+    FLASH_SCK,
+    FLASH_MISO,
+    FLASH_MOSI,
+    FLASH_CS
+  );
+
+  // Cek JEDEC ID
+  uint8_t id[3];
+
+  readJEDEC(id);
+
+  Serial0.print("JEDEC ID: ");
+
+  for (int i = 0; i < 3; i++)
+  {
+    Serial0.printf("%02X ", id[i]);
+  }
+
+  Serial0.println();
+
+  if (
+    id[0] != 0xEF ||
+    id[1] != 0x40 ||
+    id[2] != 0x16
+  )
+  {
+    Serial0.println("ERROR: W25Q32 not detected!");
+
+    while (true)
+    {
+      delay(1000);
+    }
+  }
+
+  Serial0.println("W25Q32 DETECTED!");
+
+  // Siapkan record contoh
+  TestRecord expectedRecord;
+  createTestRecord(expectedRecord);
+
+  // Baca isi alamat pengujian
+  TestRecord storedRecord;
+
+  readFlash(
+    TEST_ADDRESS,
+    (uint8_t *)&storedRecord,
+    sizeof(storedRecord)
+  );
+
+  Serial0.println();
+  Serial0.println("Test address: 0x000000");
+  Serial0.println("Record size : 32 bytes");
+
+  // ========================================
+  // KONDISI 1: FLASH KOSONG
+  // ========================================
+
+  if (isErased(
+    (const uint8_t *)&storedRecord,
+    sizeof(storedRecord)
+  ))
+  {
+    Serial0.println();
+    Serial0.println("FLASH LOCATION IS EMPTY.");
+    Serial0.println("Starting Page Program...");
+
+    bool success = pageProgram(
+      TEST_ADDRESS,
+      (const uint8_t *)&expectedRecord,
+      sizeof(expectedRecord)
+    );
+
+    if (!success)
+    {
+      Serial0.println("PAGE PROGRAM FAILED!");
+
+      while (true)
+      {
+        delay(1000);
+      }
+    }
+
+    // Baca ulang
+    TestRecord readBackRecord;
+
+    readFlash(
+      TEST_ADDRESS,
+      (uint8_t *)&readBackRecord,
+      sizeof(readBackRecord)
+    );
+
+    Serial0.println();
+    Serial0.println("READ BACK COMPLETED.");
+
+    // Bandingkan byte asli dan hasil baca
+    if (
+      memcmp(
+        &expectedRecord,
+        &readBackRecord,
+        sizeof(TestRecord)
+      ) != 0
+    )
+    {
+      Serial0.println("READ BACK FAILED!");
+      Serial0.println("Data mismatch!");
+
+      while (true)
+      {
+        delay(1000);
+      }
+    }
+
+    Serial0.println("BYTE COMPARISON: PASS");
+
+    if (!validateRecord(readBackRecord))
+    {
+      Serial0.println("CRC VALIDATION: FAILED!");
+
+      while (true)
+      {
+        delay(1000);
+      }
+    }
+
+    Serial0.println("CRC VALIDATION: PASS");
+
+    printRecord(readBackRecord);
+
+    Serial0.println();
+    Serial0.println("====================================");
+    Serial0.println(" FIRST WRITE + READ BACK: PASS");
+    Serial0.println("====================================");
+
+    Serial0.println();
+    Serial0.println("NEXT STEP:");
+    Serial0.println("Disconnect ALL power from ESP32.");
+    Serial0.println("Wait at least 5 seconds.");
+    Serial0.println("Reconnect power WITHOUT reflashing.");
+    Serial0.println("Persistence will be checked on reboot.");
+  }
+
+  // ========================================
+  // KONDISI 2: RECORD SUDAH ADA
+  // ========================================
+
+  else
+  {
+    Serial0.println();
+    Serial0.println("EXISTING RECORD FOUND.");
+
+    if (!validateRecord(storedRecord))
+    {
+      Serial0.println("RECORD CRC OR MAGIC INVALID!");
+      Serial0.println("No data has been overwritten.");
+
+      while (true)
+      {
+        delay(1000);
+      }
+    }
+
+    Serial0.println("STORED RECORD CRC: PASS");
+
+    // Pastikan isi sama dengan record pengujian
+    if (
+      memcmp(
+        &expectedRecord,
+        &storedRecord,
+        sizeof(TestRecord)
+      ) != 0
+    )
+    {
+      Serial0.println("RECORD CONTENT DIFFERS.");
+      Serial0.println("No data has been overwritten.");
+
+      printRecord(storedRecord);
+
+      while (true)
+      {
+        delay(1000);
+      }
+    }
+
+    printRecord(storedRecord);
+
+    Serial0.println();
+    Serial0.println("====================================");
+    Serial0.println(" PERSISTENCE CHECK: PASS");
+    Serial0.println(" RECORD STILL EXISTS.");
+    Serial0.println(" CRC AND DATA MATCH.");
+    Serial0.println("====================================");
+  }
+}
+
+// ============================================
+// 17. LOOP
+// ============================================
+
+void loop()
+{
+  // Tidak ada penulisan berulang.
+  delay(1000);
+}

@@ -1,0 +1,1227 @@
+
+#include <Arduino.h>
+#include <SPI.h>
+#include <Wire.h>
+#include <RTClib.h>
+#include <stddef.h>
+#include <string.h>
+
+// ==================================================
+// 1. KONFIGURASI PIN ESP32-S3
+// ==================================================
+
+// MAX3485
+#define RS485_RX_PIN  6
+#define RS485_TX_PIN  7
+#define RS485_DE_RE   16
+
+// RTC DS3231
+#define RTC_SDA_PIN   4
+#define RTC_SCL_PIN   5
+
+// W25Q32
+#define FLASH_CS      10
+#define FLASH_MOSI    11
+#define FLASH_SCK     12
+#define FLASH_MISO    13
+
+// ==================================================
+// 2. KONFIGURASI MODBUS
+// ==================================================
+
+#define MODBUS_SLAVE_ID  1
+#define MODBUS_BAUD      4800
+
+HardwareSerial RS485Serial(1);
+
+const uint8_t requestFrame[] = {
+  0x01, 0x03, 0x00, 0x00,
+  0x00, 0x01, 0x84, 0x0A
+};
+
+// ==================================================
+// 3. KONFIGURASI RTC
+// ==================================================
+
+RTC_DS3231 rtc;
+
+bool rtcReady = false;
+
+// RTC menggunakan waktu lokal WIB.
+// Timestamp yang disimpan menggunakan UTC.
+#define UTC_OFFSET_SECONDS (7UL * 60UL * 60UL)
+
+// ==================================================
+// 4. KONFIGURASI W25Q32
+// ==================================================
+
+#define FLASH_SIZE       (4UL * 1024UL * 1024UL)
+
+#define CMD_WRITE_ENABLE 0x06
+#define CMD_READ_STATUS  0x05
+#define CMD_READ_DATA    0x03
+#define CMD_PAGE_PROGRAM 0x02
+#define CMD_JEDEC_ID     0x9F
+
+#define PAGE_SIZE        256
+
+// Area pengujian sebelumnya dipertahankan.
+#define LEGACY_START     0x001000UL
+#define LEGACY_END       0x002000UL
+
+// Area baru untuk integrasi empat komponen.
+#define STORAGE_START    0x002000UL
+#define STORAGE_END      0x003000UL
+
+#define RECORD_SIZE      32
+
+SPISettings flashSettings(
+  4000000,
+  MSBFIRST,
+  SPI_MODE0
+);
+
+// ==================================================
+// 5. STRUKTUR RECORD
+// ==================================================
+
+struct __attribute__((packed)) WindRecord
+{
+  uint8_t magic[4];
+
+  uint8_t version;
+  uint8_t flags;
+
+  uint32_t sequence;
+
+  uint16_t wind_raw_x10;
+
+  uint32_t timestamp_utc;
+
+  uint8_t reserved[14];
+
+  uint16_t crc;
+};
+
+static_assert(
+  sizeof(WindRecord) == RECORD_SIZE,
+  "Record must be exactly 32 bytes"
+);
+
+// ==================================================
+// 6. CRC16 MODBUS
+// ==================================================
+
+uint16_t calculateCRC(
+  const uint8_t *data,
+  size_t length
+)
+{
+  uint16_t crc = 0xFFFF;
+
+  for (size_t i = 0; i < length; i++)
+  {
+    crc ^= data[i];
+
+    for (uint8_t j = 0; j < 8; j++)
+    {
+      if (crc & 0x0001)
+      {
+        crc >>= 1;
+        crc ^= 0xA001;
+      }
+      else
+      {
+        crc >>= 1;
+      }
+    }
+  }
+
+  return crc;
+}
+
+// ==================================================
+// 7. KONTROL ARAH MAX3485
+// ==================================================
+
+void setTransmitMode()
+{
+  digitalWrite(RS485_DE_RE, HIGH);
+}
+
+void setReceiveMode()
+{
+  digitalWrite(RS485_DE_RE, LOW);
+}
+
+// ==================================================
+// 8. KIRIM REQUEST MODBUS
+// ==================================================
+
+void sendModbusRequest()
+{
+  // Bersihkan buffer RX lama
+  while (RS485Serial.available())
+  {
+    RS485Serial.read();
+  }
+
+  setTransmitMode();
+
+  delayMicroseconds(100);
+
+  RS485Serial.write(
+    requestFrame,
+    sizeof(requestFrame)
+  );
+
+  // Tunggu transmisi selesai
+  RS485Serial.flush();
+
+  delayMicroseconds(200);
+
+  setReceiveMode();
+
+  delayMicroseconds(50);
+}
+
+// ==================================================
+// 9. MENERIMA RESPONS MODBUS
+// ==================================================
+
+uint8_t receiveModbusResponse(
+  uint8_t *buffer,
+  uint8_t maxLength
+)
+{
+  uint8_t count = 0;
+
+  unsigned long start = millis();
+  unsigned long lastByte = 0;
+
+  bool received = false;
+
+  const uint32_t TOTAL_TIMEOUT = 500;
+  const uint32_t INTERBYTE_TIMEOUT = 20;
+
+  while (millis() - start < TOTAL_TIMEOUT)
+  {
+    while (RS485Serial.available())
+    {
+      uint8_t incoming = RS485Serial.read();
+
+      if (count < maxLength)
+      {
+        buffer[count++] = incoming;
+      }
+
+      received = true;
+      lastByte = millis();
+    }
+
+    if (
+      received &&
+      millis() - lastByte >= INTERBYTE_TIMEOUT
+    )
+    {
+      break;
+    }
+
+    delay(1);
+  }
+
+  return count;
+}
+
+// ==================================================
+// 10. VALIDASI FRAME MODBUS
+// ==================================================
+
+bool parseModbusResponse(
+  const uint8_t *buffer,
+  uint8_t length,
+  uint16_t &rawWind
+)
+{
+  for (uint8_t i = 0; i + 7 <= length; i++)
+  {
+    if (
+      buffer[i] == MODBUS_SLAVE_ID &&
+      buffer[i + 1] == 0x03 &&
+      buffer[i + 2] == 0x02
+    )
+    {
+      uint16_t calculatedCRC =
+        calculateCRC(&buffer[i], 5);
+
+      uint16_t receivedCRC =
+        buffer[i + 5] |
+        ((uint16_t)buffer[i + 6] << 8);
+
+      if (calculatedCRC == receivedCRC)
+      {
+        rawWind =
+          ((uint16_t)buffer[i + 3] << 8) |
+          buffer[i + 4];
+
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+// ==================================================
+// 11. PEMBACAAN WIND SPEED
+// ==================================================
+
+bool readWindSpeed(uint16_t &rawWind)
+{
+  uint8_t response[64];
+
+  Serial0.println();
+  Serial0.println("Reading wind speed sensor...");
+
+  sendModbusRequest();
+
+  uint8_t length = receiveModbusResponse(
+    response,
+    sizeof(response)
+  );
+
+  Serial0.print("Received bytes: ");
+  Serial0.println(length);
+
+  Serial0.print("RX HEX: ");
+
+  for (uint8_t i = 0; i < length; i++)
+  {
+    Serial0.printf("%02X ", response[i]);
+  }
+
+  Serial0.println();
+
+  if (
+    parseModbusResponse(
+      response,
+      length,
+      rawWind
+    )
+  )
+  {
+    Serial0.println("MODBUS CRC: PASS");
+
+    return true;
+  }
+
+  Serial0.println("MODBUS READ FAILED!");
+
+  return false;
+}
+
+// ==================================================
+// 12. FUNGSI RTC
+// ==================================================
+
+void printDateTime(DateTime dt)
+{
+  char buffer[30];
+
+  snprintf(
+    buffer,
+    sizeof(buffer),
+    "%04d-%02d-%02d %02d:%02d:%02d",
+    dt.year(),
+    dt.month(),
+    dt.day(),
+    dt.hour(),
+    dt.minute(),
+    dt.second()
+  );
+
+  Serial0.println(buffer);
+}
+
+void printRTC()
+{
+  if (!rtcReady)
+  {
+    Serial0.println("RTC is not ready.");
+    return;
+  }
+
+  DateTime now = rtc.now();
+
+  Serial0.println();
+  Serial0.println("========== RTC STATUS ==========");
+
+  Serial0.print("Local WIB: ");
+  printDateTime(now);
+
+  uint32_t epochUtc =
+    now.unixtime() - UTC_OFFSET_SECONDS;
+
+  DateTime utcNow(epochUtc);
+
+  Serial0.print("UTC       : ");
+  printDateTime(utcNow);
+
+  Serial0.print("Unix UTC  : ");
+  Serial0.println(epochUtc);
+
+  Serial0.println("================================");
+}
+
+// ==================================================
+// 13. FUNGSI FLASH
+// ==================================================
+
+void flashSelect()
+{
+  digitalWrite(FLASH_CS, LOW);
+}
+
+void flashDeselect()
+{
+  digitalWrite(FLASH_CS, HIGH);
+}
+
+void readJEDEC(uint8_t *id)
+{
+  SPI.beginTransaction(flashSettings);
+
+  flashSelect();
+
+  SPI.transfer(CMD_JEDEC_ID);
+
+  id[0] = SPI.transfer(0xFF);
+  id[1] = SPI.transfer(0xFF);
+  id[2] = SPI.transfer(0xFF);
+
+  flashDeselect();
+
+  SPI.endTransaction();
+}
+
+uint8_t readFlashStatus()
+{
+  SPI.beginTransaction(flashSettings);
+
+  flashSelect();
+
+  SPI.transfer(CMD_READ_STATUS);
+
+  uint8_t status = SPI.transfer(0xFF);
+
+  flashDeselect();
+
+  SPI.endTransaction();
+
+  return status;
+}
+
+bool waitFlashReady(uint32_t timeoutMs)
+{
+  unsigned long start = millis();
+
+  while (millis() - start < timeoutMs)
+  {
+    if ((readFlashStatus() & 0x01) == 0)
+    {
+      return true;
+    }
+
+    delay(1);
+  }
+
+  return false;
+}
+
+bool flashWriteEnable()
+{
+  if (!waitFlashReady(3000))
+  {
+    return false;
+  }
+
+  SPI.beginTransaction(flashSettings);
+
+  flashSelect();
+
+  SPI.transfer(CMD_WRITE_ENABLE);
+
+  flashDeselect();
+
+  SPI.endTransaction();
+
+  return (readFlashStatus() & 0x02) != 0;
+}
+
+// ==================================================
+// 14. READ FLASH
+// ==================================================
+
+void readFlash(
+  uint32_t address,
+  uint8_t *buffer,
+  uint16_t length
+)
+{
+  SPI.beginTransaction(flashSettings);
+
+  flashSelect();
+
+  SPI.transfer(CMD_READ_DATA);
+
+  SPI.transfer((address >> 16) & 0xFF);
+  SPI.transfer((address >> 8) & 0xFF);
+  SPI.transfer(address & 0xFF);
+
+  for (uint16_t i = 0; i < length; i++)
+  {
+    buffer[i] = SPI.transfer(0xFF);
+  }
+
+  flashDeselect();
+
+  SPI.endTransaction();
+}
+
+// ==================================================
+// 15. PAGE PROGRAM
+// ==================================================
+
+bool pageProgram(
+  uint32_t address,
+  const uint8_t *data,
+  uint16_t length
+)
+{
+  if (
+    length == 0 ||
+    length > PAGE_SIZE ||
+    address >= FLASH_SIZE ||
+    (address + length) > FLASH_SIZE
+  )
+  {
+    return false;
+  }
+
+  uint16_t pageOffset = address % PAGE_SIZE;
+
+  if (pageOffset + length > PAGE_SIZE)
+  {
+    return false;
+  }
+
+  if (!flashWriteEnable())
+  {
+    return false;
+  }
+
+  SPI.beginTransaction(flashSettings);
+
+  flashSelect();
+
+  SPI.transfer(CMD_PAGE_PROGRAM);
+
+  SPI.transfer((address >> 16) & 0xFF);
+  SPI.transfer((address >> 8) & 0xFF);
+  SPI.transfer(address & 0xFF);
+
+  for (uint16_t i = 0; i < length; i++)
+  {
+    SPI.transfer(data[i]);
+  }
+
+  flashDeselect();
+
+  SPI.endTransaction();
+
+  return waitFlashReady(5000);
+}
+
+// ==================================================
+// 16. VALIDASI RECORD
+// ==================================================
+
+bool isErased(
+  const uint8_t *data,
+  size_t length
+)
+{
+  for (size_t i = 0; i < length; i++)
+  {
+    if (data[i] != 0xFF)
+    {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+bool validateRecord(const WindRecord &record)
+{
+  if (
+    record.magic[0] != 'W' ||
+    record.magic[1] != 'N' ||
+    record.magic[2] != 'D' ||
+    record.magic[3] != '1' ||
+    record.version != 1
+  )
+  {
+    return false;
+  }
+
+  uint16_t calculatedCRC = calculateCRC(
+    (const uint8_t *)&record,
+    offsetof(WindRecord, crc)
+  );
+
+  return calculatedCRC == record.crc;
+}
+
+// ==================================================
+// 17. SCAN SECTOR DAN CARI SLOT BERIKUTNYA
+// ==================================================
+
+bool scanSector(
+  uint32_t startAddress,
+  uint32_t endAddress,
+  uint32_t firstSequence,
+  uint32_t &nextAddress,
+  uint32_t &nextSequence,
+  uint32_t &recordCount
+)
+{
+  uint8_t buffer[RECORD_SIZE];
+
+  bool encounteredEmpty = false;
+
+  nextAddress = endAddress;
+  nextSequence = firstSequence;
+  recordCount = 0;
+
+  for (
+    uint32_t address = startAddress;
+    address + RECORD_SIZE <= endAddress;
+    address += RECORD_SIZE
+  )
+  {
+    readFlash(
+      address,
+      buffer,
+      RECORD_SIZE
+    );
+
+    if (isErased(buffer, RECORD_SIZE))
+    {
+      if (!encounteredEmpty)
+      {
+        nextAddress = address;
+        encounteredEmpty = true;
+      }
+
+      continue;
+    }
+
+    if (encounteredEmpty)
+    {
+      Serial0.println("ERROR: Storage gap detected!");
+      return false;
+    }
+
+    WindRecord record;
+
+    memcpy(
+      &record,
+      buffer,
+      sizeof(record)
+    );
+
+    if (!validateRecord(record))
+    {
+      Serial0.print("INVALID RECORD AT: 0x");
+      Serial0.println(address, HEX);
+
+      return false;
+    }
+
+    if (record.sequence != nextSequence)
+    {
+      Serial0.println("ERROR: Sequence mismatch!");
+
+      Serial0.print("Expected: ");
+      Serial0.println(nextSequence);
+
+      Serial0.print("Found: ");
+      Serial0.println(record.sequence);
+
+      return false;
+    }
+
+    nextSequence++;
+    recordCount++;
+  }
+
+  return true;
+}
+
+// ==================================================
+// 18. VARIABEL STORAGE
+// ==================================================
+
+uint32_t nextAddress = STORAGE_START;
+uint32_t nextSequence = 1;
+
+uint32_t legacyCount = 0;
+uint32_t currentCount = 0;
+
+bool storageReady = false;
+
+// ==================================================
+// 19. INISIALISASI STORAGE
+// ==================================================
+
+bool initializeStorage()
+{
+  uint32_t legacyNextAddress;
+  uint32_t legacyNextSequence;
+
+  uint32_t currentNextAddress;
+  uint32_t currentNextSequence;
+
+  Serial0.println();
+  Serial0.println("Scanning previous test records...");
+
+  if (!scanSector(
+    LEGACY_START,
+    LEGACY_END,
+    1,
+    legacyNextAddress,
+    legacyNextSequence,
+    legacyCount
+  ))
+  {
+    Serial0.println("Legacy sector validation FAILED!");
+    return false;
+  }
+
+  Serial0.print("Previous records: ");
+  Serial0.println(legacyCount);
+
+  Serial0.print("Next sequence: ");
+  Serial0.println(legacyNextSequence);
+
+  Serial0.println();
+  Serial0.println("Scanning integration sector...");
+
+  if (!scanSector(
+    STORAGE_START,
+    STORAGE_END,
+    legacyNextSequence,
+    currentNextAddress,
+    currentNextSequence,
+    currentCount
+  ))
+  {
+    Serial0.println("Integration sector validation FAILED!");
+    return false;
+  }
+
+  nextAddress = currentNextAddress;
+  nextSequence = currentNextSequence;
+
+  Serial0.print("Existing integration records: ");
+  Serial0.println(currentCount);
+
+  Serial0.print("Next storage address: 0x");
+  Serial0.println(nextAddress, HEX);
+
+  Serial0.print("Next sequence: ");
+  Serial0.println(nextSequence);
+
+  if (nextAddress >= STORAGE_END)
+  {
+    Serial0.println("ERROR: Integration sector FULL!");
+    return false;
+  }
+
+  return true;
+}
+
+// ==================================================
+// 20. MEMBUAT RECORD
+// ==================================================
+
+void createRecord(
+  WindRecord &record,
+  uint32_t sequence,
+  uint16_t rawWind,
+  uint32_t timestampUtc
+)
+{
+  memset(&record, 0, sizeof(record));
+
+  record.magic[0] = 'W';
+  record.magic[1] = 'N';
+  record.magic[2] = 'D';
+  record.magic[3] = '1';
+
+  record.version = 1;
+
+  // Bit 0 = wind data valid.
+  // RTC tersedia sehingga tidak memakai bit placeholder.
+  record.flags = 0x01;
+
+  record.sequence = sequence;
+
+  record.wind_raw_x10 = rawWind;
+
+  record.timestamp_utc = timestampUtc;
+
+  record.crc = calculateCRC(
+    (const uint8_t *)&record,
+    offsetof(WindRecord, crc)
+  );
+}
+
+// ==================================================
+// 21. MENYIMPAN RECORD
+// ==================================================
+
+bool saveWindRecord(
+  uint16_t rawWind,
+  uint32_t timestampUtc
+)
+{
+  if (!storageReady)
+  {
+    Serial0.println("Storage not ready!");
+    return false;
+  }
+
+  if (nextAddress + RECORD_SIZE > STORAGE_END)
+  {
+    Serial0.println("Storage sector is full!");
+    return false;
+  }
+
+  // Periksa ulang slot sebelum menulis.
+  uint8_t currentData[RECORD_SIZE];
+
+  readFlash(
+    nextAddress,
+    currentData,
+    RECORD_SIZE
+  );
+
+  if (!isErased(currentData, RECORD_SIZE))
+  {
+    Serial0.println("ERROR: Next slot is not empty!");
+    Serial0.println("Write aborted.");
+    storageReady = false;
+    return false;
+  }
+
+  WindRecord newRecord;
+
+  createRecord(
+    newRecord,
+    nextSequence,
+    rawWind,
+    timestampUtc
+  );
+
+  Serial0.println();
+  Serial0.println("Preparing record...");
+
+  Serial0.print("Sequence: ");
+  Serial0.println(nextSequence);
+
+  Serial0.print("Wind speed: ");
+  Serial0.print(rawWind / 10.0f, 1);
+  Serial0.println(" m/s");
+
+  Serial0.print("Timestamp UTC: ");
+  Serial0.println(timestampUtc);
+
+  Serial0.print("Storage address: 0x");
+  Serial0.println(nextAddress, HEX);
+
+  // Page Program
+  Serial0.println();
+  Serial0.println("Writing to W25Q32...");
+
+  if (!pageProgram(
+    nextAddress,
+    (const uint8_t *)&newRecord,
+    sizeof(newRecord)
+  ))
+  {
+    Serial0.println("PAGE PROGRAM FAILED!");
+    storageReady = false;
+    return false;
+  }
+
+  Serial0.println("PAGE PROGRAM: PASS");
+
+  // Read back
+  WindRecord readBack;
+
+  readFlash(
+    nextAddress,
+    (uint8_t *)&readBack,
+    sizeof(readBack)
+  );
+
+  if (
+    memcmp(
+      &newRecord,
+      &readBack,
+      sizeof(newRecord)
+    ) != 0
+  )
+  {
+    Serial0.println("BYTE COMPARISON: FAILED!");
+    storageReady = false;
+    return false;
+  }
+
+  Serial0.println("BYTE COMPARISON: PASS");
+
+  // CRC validation
+  if (!validateRecord(readBack))
+  {
+    Serial0.println("RECORD CRC: FAILED!");
+    storageReady = false;
+    return false;
+  }
+
+  Serial0.println("RECORD CRC: PASS");
+
+  // Tampilkan hasil
+  Serial0.println();
+  Serial0.println("========== SAVED RECORD ==========");
+
+  Serial0.print("Sequence     : ");
+  Serial0.println(readBack.sequence);
+
+  Serial0.print("Wind raw     : ");
+  Serial0.println(readBack.wind_raw_x10);
+
+  Serial0.print("Wind speed   : ");
+  Serial0.print(readBack.wind_raw_x10 / 10.0f, 1);
+  Serial0.println(" m/s");
+
+  Serial0.print("Timestamp UTC: ");
+  Serial0.println(readBack.timestamp_utc);
+
+  Serial0.print("Flash addr   : 0x");
+  Serial0.println(nextAddress, HEX);
+
+  Serial0.print("CRC          : 0x");
+  Serial0.println(readBack.crc, HEX);
+
+  Serial0.println("STORAGE: PASS");
+  Serial0.println("==================================");
+
+  // Perbarui posisi append hanya setelah verifikasi sukses.
+  nextAddress += RECORD_SIZE;
+  nextSequence++;
+  currentCount++;
+
+  return true;
+}
+
+// ==================================================
+// 22. TAMPILKAN HELP
+// ==================================================
+
+void printHelp()
+{
+  Serial0.println();
+  Serial0.println("========== COMMANDS ==========");
+  Serial0.println("S = Read wind and save record");
+  Serial0.println("R = Read RTC time");
+  Serial0.println("T = Set RTC to compile time");
+  Serial0.println("H = Show help");
+  Serial0.println("==============================");
+}
+
+// ==================================================
+// 23. SETUP
+// ==================================================
+
+void setup()
+{
+  Serial0.begin(115200);
+  delay(1500);
+
+  Serial0.println();
+  Serial0.println("======================================");
+  Serial0.println(" FIXED STATION - INTEGRATION TEST");
+  Serial0.println(" WIND + RTC + W25Q32");
+  Serial0.println(" ESP32-S3 + MAX3485");
+  Serial0.println("======================================");
+
+  // --------------------------------------
+  // Inisialisasi RS485
+  // --------------------------------------
+
+  pinMode(RS485_DE_RE, OUTPUT);
+  setReceiveMode();
+
+  RS485Serial.begin(
+    MODBUS_BAUD,
+    SERIAL_8N1,
+    RS485_RX_PIN,
+    RS485_TX_PIN
+  );
+
+  Serial0.println("UART1 RS485: INITIALIZED");
+
+  // --------------------------------------
+  // Inisialisasi I2C dan RTC
+  // --------------------------------------
+
+  Wire.begin(
+    RTC_SDA_PIN,
+    RTC_SCL_PIN
+  );
+
+  if (!rtc.begin(&Wire))
+  {
+    Serial0.println("ERROR: DS3231 NOT FOUND!");
+
+    while (true)
+    {
+      delay(1000);
+    }
+  }
+
+  Serial0.println("DS3231: DETECTED");
+
+  if (rtc.lostPower())
+  {
+    Serial0.println();
+    Serial0.println("WARNING: RTC LOST POWER!");
+    Serial0.println("Type T to set RTC from compile time.");
+
+    rtcReady = false;
+  }
+  else
+  {
+    rtcReady = true;
+
+    Serial0.println("RTC POWER STATUS: NORMAL");
+    printRTC();
+  }
+
+  // --------------------------------------
+  // Inisialisasi SPI dan W25Q32
+  // --------------------------------------
+
+  pinMode(FLASH_CS, OUTPUT);
+  flashDeselect();
+
+  SPI.begin(
+    FLASH_SCK,
+    FLASH_MISO,
+    FLASH_MOSI,
+    FLASH_CS
+  );
+
+  uint8_t id[3];
+
+  readJEDEC(id);
+
+  Serial0.printf(
+    "JEDEC ID: %02X %02X %02X\n",
+    id[0], id[1], id[2]
+  );
+
+  if (
+    id[0] != 0xEF ||
+    id[1] != 0x40 ||
+    id[2] != 0x16
+  )
+  {
+    Serial0.println("ERROR: W25Q32 NOT FOUND!");
+
+    while (true)
+    {
+      delay(1000);
+    }
+  }
+
+  Serial0.println("W25Q32: DETECTED");
+
+  if (!waitFlashReady(3000))
+  {
+    Serial0.println("ERROR: FLASH BUSY!");
+
+    while (true)
+    {
+      delay(1000);
+    }
+  }
+
+  // --------------------------------------
+  // Scan sektor dan cari slot berikutnya
+  // --------------------------------------
+
+  storageReady = initializeStorage();
+
+  if (!storageReady)
+  {
+    Serial0.println();
+    Serial0.println("STORAGE INITIALIZATION FAILED!");
+    Serial0.println("No new records will be written.");
+  }
+  else
+  {
+    Serial0.println();
+    Serial0.println("STORAGE INITIALIZATION: PASS");
+  }
+
+  Serial0.println();
+  Serial0.println("SYSTEM INITIALIZATION COMPLETE.");
+
+  printHelp();
+}
+
+// ==================================================
+// 24. LOOP
+// ==================================================
+
+void loop()
+{
+  if (!Serial0.available())
+  {
+    delay(5);
+    return;
+  }
+
+  char command = Serial0.read();
+
+  // Abaikan line ending
+  if (command == '\n' || command == '\r')
+  {
+    return;
+  }
+
+  // --------------------------------------
+  // COMMAND S: READ + SAVE
+  // --------------------------------------
+
+  if (command == 'S' || command == 's')
+  {
+    Serial0.println();
+    Serial0.println("SAVE COMMAND RECEIVED!");
+
+    if (!rtcReady)
+    {
+      Serial0.println("ERROR: RTC time is not valid.");
+      Serial0.println("Set RTC first using command T.");
+      return;
+    }
+
+    if (!storageReady)
+    {
+      Serial0.println("ERROR: Storage is not ready.");
+      return;
+    }
+
+    // Baca sensor
+    uint16_t rawWind = 0;
+
+    if (!readWindSpeed(rawWind))
+    {
+      Serial0.println("Sensor invalid. No record written.");
+      return;
+    }
+
+    Serial0.print("Wind speed: ");
+    Serial0.print(rawWind / 10.0f, 1);
+    Serial0.println(" m/s");
+
+    // Baca waktu RTC
+    DateTime localNow = rtc.now();
+
+    // Konversi waktu WIB menjadi UTC
+    uint32_t timestampUtc =
+      localNow.unixtime() - UTC_OFFSET_SECONDS;
+
+    DateTime utcNow(timestampUtc);
+
+    Serial0.print("Timestamp WIB: ");
+    printDateTime(localNow);
+
+    Serial0.print("Timestamp UTC: ");
+    printDateTime(utcNow);
+
+    // Simpan data
+    if (saveWindRecord(rawWind, timestampUtc))
+    {
+      Serial0.println();
+      Serial0.println("INTEGRATION TEST: PASS");
+    }
+    else
+    {
+      Serial0.println();
+      Serial0.println("INTEGRATION TEST: FAILED");
+    }
+  }
+
+  // --------------------------------------
+  // COMMAND R: READ RTC
+  // --------------------------------------
+
+  else if (command == 'R' || command == 'r')
+  {
+    printRTC();
+  }
+
+  // --------------------------------------
+  // COMMAND T: SET RTC
+  // --------------------------------------
+
+  else if (command == 'T' || command == 't')
+  {
+    Serial0.println();
+    Serial0.println("Setting RTC using compile time...");
+
+    rtc.adjust(
+      DateTime(F(__DATE__), F(__TIME__))
+    );
+
+    rtcReady = !rtc.lostPower();
+
+    if (rtcReady)
+    {
+      Serial0.println("RTC UPDATE: PASS");
+      printRTC();
+    }
+    else
+    {
+      Serial0.println("RTC UPDATE FAILED!");
+    }
+  }
+
+  // --------------------------------------
+  // COMMAND H: HELP
+  // --------------------------------------
+
+  else if (command == 'H' || command == 'h')
+  {
+    printHelp();
+  }
+
+  else
+  {
+    Serial0.println("Unknown command. Type H for help.");
+  }
+}

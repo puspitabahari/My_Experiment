@@ -1,0 +1,311 @@
+
+#include <Arduino.h>
+#include <Wire.h>
+#include <RTClib.h>
+
+// ========================================
+// KONFIGURASI RTC
+// ========================================
+
+#define RTC_SDA_PIN 4
+#define RTC_SCL_PIN 5
+
+#define RTC_ADDRESS 0x68
+
+RTC_DS3231 rtc;
+
+bool rtcReady = false;
+
+// ========================================
+// VALIDASI TANGGAL
+// ========================================
+
+bool isLeapYear(int year) {
+  return (year % 4 == 0 && year % 100 != 0) ||
+         (year % 400 == 0);
+}
+
+int daysInMonth(int month, int year) {
+  const int days[] = {
+    31, 28, 31, 30, 31, 30,
+    31, 31, 30, 31, 30, 31
+  };
+
+  if (month == 2 && isLeapYear(year)) {
+    return 29;
+  }
+
+  return days[month - 1];
+}
+
+bool validDateTime(
+  int year,
+  int month,
+  int day,
+  int hour,
+  int minute,
+  int second
+) {
+  if (year < 2000 || year > 2099) return false;
+  if (month < 1 || month > 12) return false;
+  if (day < 1 || day > daysInMonth(month, year)) {
+    return false;
+  }
+  if (hour < 0 || hour > 23) return false;
+  if (minute < 0 || minute > 59) return false;
+  if (second < 0 || second > 59) return false;
+
+  return true;
+}
+
+// ========================================
+// TAMPILKAN WAKTU
+// ========================================
+
+void printDateTime(DateTime now) {
+  Serial0.printf(
+    "%04d-%02d-%02d %02d:%02d:%02d\n",
+    now.year(),
+    now.month(),
+    now.day(),
+    now.hour(),
+    now.minute(),
+    now.second()
+  );
+}
+
+// ========================================
+// BACA RTC
+// ========================================
+
+void readRTC() {
+  if (!rtcReady) {
+    Serial0.println("RTC NOT READY!");
+    return;
+  }
+
+  DateTime now = rtc.now();
+
+  Serial0.println();
+  Serial0.println("========== RTC DATA ==========");
+
+  Serial0.print("Date & Time WIB : ");
+  printDateTime(now);
+
+  Serial0.print("Unix Timestamp  : ");
+  Serial0.println(now.unixtime());
+
+  Serial0.print("Temperature     : ");
+  Serial0.print(rtc.getTemperature(), 2);
+  Serial0.println(" C");
+
+  Serial0.println("==============================");
+}
+
+// ========================================
+// ATUR WAKTU RTC
+// Format:
+// SET,YYYY,MM,DD,HH,MM,SS
+// ========================================
+
+void setRTC(String command) {
+  int year, month, day;
+  int hour, minute, second;
+
+  int parsed = sscanf(
+    command.c_str(),
+    "SET,%d,%d,%d,%d,%d,%d",
+    &year,
+    &month,
+    &day,
+    &hour,
+    &minute,
+    &second
+  );
+
+  if (parsed != 6) {
+    Serial0.println("INVALID FORMAT!");
+    return;
+  }
+
+  if (!validDateTime(
+    year, month, day,
+    hour, minute, second
+  )) {
+    Serial0.println("INVALID DATE OR TIME!");
+    return;
+  }
+
+  DateTime newTime(
+    year, month, day,
+    hour, minute, second
+  );
+
+  Serial0.println("Setting RTC...");
+
+  rtc.adjust(newTime);
+
+  delay(100);
+
+  DateTime verify = rtc.now();
+
+  bool success =
+    verify.year() == year &&
+    verify.month() == month &&
+    verify.day() == day &&
+    verify.hour() == hour &&
+    verify.minute() == minute &&
+    verify.second() == second;
+
+  if (success) {
+    rtcReady = true;
+
+    Serial0.println("RTC SET: PASS");
+
+    Serial0.print("Verified time: ");
+    printDateTime(verify);
+  } else {
+    Serial0.println("RTC SET: FAILED!");
+  }
+}
+
+// ========================================
+// I2C SCANNER
+// ========================================
+
+void scanI2C() {
+  Serial0.println();
+  Serial0.println("Scanning I2C...");
+
+  bool found = false;
+
+  for (uint8_t address = 1; address < 127; address++) {
+    Wire.beginTransmission(address);
+
+    if (Wire.endTransmission() == 0) {
+      Serial0.print("I2C Device Found: 0x");
+      Serial0.println(address, HEX);
+
+      found = true;
+    }
+  }
+
+  if (!found) {
+    Serial0.println("NO I2C DEVICE FOUND!");
+  }
+}
+
+// ========================================
+// COMMAND HELP
+// ========================================
+
+void printHelp() {
+  Serial0.println();
+  Serial0.println("========== RTC COMMAND ==========");
+  Serial0.println("R = Read RTC");
+  Serial0.println("T = Read RTC temperature");
+  Serial0.println(
+    "SET,YYYY,MM,DD,HH,MM,SS = Set RTC"
+  );
+  Serial0.println("H = Show help");
+  Serial0.println("=================================");
+}
+
+// ========================================
+// SETUP
+// ========================================
+
+void setup() {
+  Serial0.begin(115200);
+
+  delay(1000);
+
+  Serial0.println();
+  Serial0.println("================================");
+  Serial0.println("DS3231 RTC STANDALONE TEST");
+  Serial0.println("ESP32-S3");
+  Serial0.println("================================");
+
+  // Initialize I2C
+  Wire.begin(
+    RTC_SDA_PIN,
+    RTC_SCL_PIN
+  );
+
+  Wire.setClock(100000);
+
+  // Scan I2C
+  scanI2C();
+
+  // Initialize RTC
+  Serial0.println();
+  Serial0.println("Initializing DS3231...");
+
+  if (!rtc.begin(&Wire)) {
+    Serial0.println("ERROR: DS3231 NOT FOUND!");
+    rtcReady = false;
+    return;
+  }
+
+  Serial0.println("DS3231 DETECTED!");
+
+  rtcReady = true;
+
+  // Check oscillator status
+  if (rtc.lostPower()) {
+    Serial0.println();
+    Serial0.println("WARNING: RTC LOST POWER!");
+    Serial0.println("Time may be invalid.");
+    Serial0.println("Please set RTC using SET command.");
+  } else {
+    Serial0.println("RTC OSCILLATOR: NORMAL");
+  }
+
+  // Print current time
+  Serial0.println();
+  Serial0.println("Current RTC time:");
+
+  readRTC();
+
+  printHelp();
+}
+
+// ========================================
+// LOOP
+// ========================================
+
+void loop() {
+  if (Serial0.available()) {
+    String command = Serial0.readStringUntil('\n');
+    command.trim();
+
+    if (command.equalsIgnoreCase("R")) {
+      readRTC();
+    }
+
+    else if (command.equalsIgnoreCase("T")) {
+      if (rtcReady) {
+        Serial0.print("DS3231 Temperature: ");
+        Serial0.print(rtc.getTemperature(), 2);
+        Serial0.println(" C");
+      }
+    }
+
+    else if (command.startsWith("SET,")) {
+      if (rtcReady) {
+        setRTC(command);
+      } else {
+        Serial0.println("RTC NOT DETECTED!");
+      }
+    }
+
+    else if (command.equalsIgnoreCase("H")) {
+      printHelp();
+    }
+
+    else if (command.length() > 0) {
+      Serial0.println("Unknown command.");
+      printHelp();
+    }
+  }
+}

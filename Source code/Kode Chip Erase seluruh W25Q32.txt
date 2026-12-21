@@ -1,0 +1,431 @@
+
+#include <Arduino.h>
+#include <SPI.h>
+
+// ==========================================
+// 1. PIN W25Q32 - ESP32-S3
+// ==========================================
+
+#define FLASH_CS    10
+#define FLASH_MOSI  11
+#define FLASH_SCK   12
+#define FLASH_MISO  13
+
+// ==========================================
+// 2. KONFIGURASI W25Q32
+// ==========================================
+
+#define FLASH_SIZE       (4UL * 1024UL * 1024UL)
+#define VERIFY_CHUNK     256
+
+#define CHIP_ERASE_CMD   0xC7
+#define READ_JEDEC_ID    0x9F
+#define READ_STATUS1     0x05
+#define WRITE_ENABLE     0x06
+#define READ_DATA        0x03
+
+SPISettings flashSettings(
+  4000000,
+  MSBFIRST,
+  SPI_MODE0
+);
+
+// ==========================================
+// 3. FUNGSI DASAR SPI
+// ==========================================
+
+void flashSelect()
+{
+  digitalWrite(FLASH_CS, LOW);
+}
+
+void flashDeselect()
+{
+  digitalWrite(FLASH_CS, HIGH);
+}
+
+// ==========================================
+// 4. MEMBACA JEDEC ID
+// ==========================================
+
+bool readJEDEC(uint8_t *id)
+{
+  SPI.beginTransaction(flashSettings);
+  flashSelect();
+
+  SPI.transfer(READ_JEDEC_ID);
+
+  id[0] = SPI.transfer(0xFF);
+  id[1] = SPI.transfer(0xFF);
+  id[2] = SPI.transfer(0xFF);
+
+  flashDeselect();
+  SPI.endTransaction();
+
+  return (
+    id[0] == 0xEF &&
+    id[1] == 0x40 &&
+    id[2] == 0x16
+  );
+}
+
+// ==========================================
+// 5. MEMBACA STATUS REGISTER 1
+// ==========================================
+
+uint8_t readStatus1()
+{
+  SPI.beginTransaction(flashSettings);
+  flashSelect();
+
+  SPI.transfer(READ_STATUS1);
+
+  uint8_t status = SPI.transfer(0xFF);
+
+  flashDeselect();
+  SPI.endTransaction();
+
+  return status;
+}
+
+// ==========================================
+// 6. WRITE ENABLE
+// ==========================================
+
+bool writeEnable()
+{
+  SPI.beginTransaction(flashSettings);
+  flashSelect();
+
+  SPI.transfer(WRITE_ENABLE);
+
+  flashDeselect();
+  SPI.endTransaction();
+
+  delayMicroseconds(5);
+
+  uint8_t status = readStatus1();
+
+  // Bit 1 = WEL
+  return (status & 0x02) != 0;
+}
+
+// ==========================================
+// 7. MENUNGGU FLASH SIAP
+// ==========================================
+
+bool waitUntilReady(uint32_t timeoutMs)
+{
+  uint32_t startTime = millis();
+  uint32_t lastReport = 0;
+
+  while (true)
+  {
+    uint8_t status = readStatus1();
+
+    // Bit 0 = BUSY
+    if ((status & 0x01) == 0)
+    {
+      return true;
+    }
+
+    if (millis() - startTime >= timeoutMs)
+    {
+      return false;
+    }
+
+    if (millis() - lastReport >= 5000)
+    {
+      lastReport = millis();
+
+      Serial0.print("Flash still busy... ");
+      Serial0.print((millis() - startTime) / 1000);
+      Serial0.println(" seconds");
+    }
+
+    delay(100);
+  }
+}
+
+// ==========================================
+// 8. CHIP ERASE
+// ==========================================
+
+bool eraseEntireFlash()
+{
+  Serial0.println();
+  Serial0.println("Starting CHIP ERASE...");
+
+  if (!writeEnable())
+  {
+    Serial0.println("ERROR: Write Enable failed!");
+    return false;
+  }
+
+  Serial0.println("Write Enable: OK");
+
+  SPI.beginTransaction(flashSettings);
+  flashSelect();
+
+  // Chip Erase command
+  SPI.transfer(CHIP_ERASE_CMD);
+
+  flashDeselect();
+  SPI.endTransaction();
+
+  Serial0.println("Chip Erase command sent.");
+
+  delay(100);
+
+  // Pastikan proses benar-benar dimulai
+  uint8_t status = readStatus1();
+
+  if ((status & 0x01) == 0)
+  {
+    Serial0.println("ERROR: Flash is not busy.");
+    Serial0.println(
+      "Chip Erase may be blocked by protection."
+    );
+    Serial0.print("Status Register 1: 0x");
+    Serial0.println(status, HEX);
+
+    return false;
+  }
+
+  Serial0.println("Chip Erase started!");
+
+  // Datasheet maximum sekitar 50 detik.
+  // Beri sedikit margin untuk modul yang digunakan.
+  if (!waitUntilReady(70000))
+  {
+    Serial0.println("ERROR: Chip Erase timeout!");
+    return false;
+  }
+
+  Serial0.println("CHIP ERASE COMPLETED!");
+
+  return true;
+}
+
+// ==========================================
+// 9. MEMBACA DATA FLASH
+// ==========================================
+
+void readFlash(
+  uint32_t address,
+  uint8_t *buffer,
+  uint16_t length
+)
+{
+  SPI.beginTransaction(flashSettings);
+  flashSelect();
+
+  SPI.transfer(READ_DATA);
+
+  SPI.transfer((address >> 16) & 0xFF);
+  SPI.transfer((address >> 8) & 0xFF);
+  SPI.transfer(address & 0xFF);
+
+  for (uint16_t i = 0; i < length; i++)
+  {
+    buffer[i] = SPI.transfer(0xFF);
+  }
+
+  flashDeselect();
+  SPI.endTransaction();
+}
+
+// ==========================================
+// 10. VERIFIKASI SELURUH 4 MiB
+// ==========================================
+
+bool verifyEntireFlashErased()
+{
+  uint8_t buffer[VERIFY_CHUNK];
+
+  Serial0.println();
+  Serial0.println("Verifying entire flash...");
+  Serial0.println("Expected value: 0xFF");
+
+  for (
+    uint32_t address = 0;
+    address < FLASH_SIZE;
+    address += VERIFY_CHUNK
+  )
+  {
+    readFlash(
+      address,
+      buffer,
+      VERIFY_CHUNK
+    );
+
+    for (uint16_t i = 0; i < VERIFY_CHUNK; i++)
+    {
+      if (buffer[i] != 0xFF)
+      {
+        Serial0.println();
+        Serial0.println("VERIFY FAILED!");
+
+        Serial0.print("Address: 0x");
+        Serial0.println(address + i, HEX);
+
+        Serial0.print("Value: 0x");
+        Serial0.println(buffer[i], HEX);
+
+        return false;
+      }
+    }
+
+    // Progress setiap 64 KB
+    if ((address % 65536UL) == 0)
+    {
+      Serial0.print("Verified: ");
+      Serial0.print(address / 1024UL);
+      Serial0.println(" KB");
+    }
+
+    delay(0);
+  }
+
+  Serial0.println();
+  Serial0.println("FULL FLASH VERIFICATION PASSED!");
+
+  return true;
+}
+
+// ==========================================
+// 11. SETUP
+// ==========================================
+
+void setup()
+{
+  Serial0.begin(115200);
+  delay(1500);
+
+  Serial0.println();
+  Serial0.println("==================================");
+  Serial0.println(" W25Q32 CHIP ERASE & VERIFY");
+  Serial0.println(" ESP32-S3");
+  Serial0.println("==================================");
+
+  // Inisialisasi CS
+  pinMode(FLASH_CS, OUTPUT);
+  digitalWrite(FLASH_CS, HIGH);
+
+  // Inisialisasi SPI
+  SPI.begin(
+    FLASH_SCK,
+    FLASH_MISO,
+    FLASH_MOSI,
+    FLASH_CS
+  );
+
+  // Cek JEDEC ID
+  uint8_t id[3];
+
+  if (!readJEDEC(id))
+  {
+    Serial0.println("W25Q32 NOT DETECTED!");
+
+    Serial0.print("JEDEC ID: ");
+    for (int i = 0; i < 3; i++)
+    {
+      Serial0.printf("%02X ", id[i]);
+    }
+
+    while (true)
+    {
+      delay(1000);
+    }
+  }
+
+  Serial0.print("JEDEC ID: ");
+
+  for (int i = 0; i < 3; i++)
+  {
+    Serial0.printf("%02X ", id[i]);
+  }
+
+  Serial0.println();
+  Serial0.println("W25Q32 DETECTED!");
+  Serial0.println("Capacity: 4 MiB");
+
+  uint8_t status = readStatus1();
+
+  Serial0.print("Initial Status Register 1: 0x");
+  Serial0.println(status, HEX);
+
+  // ======================================
+  // KONFIRMASI PENGHAPUSAN
+  // ======================================
+
+  Serial0.println();
+  Serial0.println("WARNING!");
+  Serial0.println("ALL DATA WILL BE DELETED.");
+  Serial0.println("Type exactly:");
+  Serial0.println("ERASE W25Q32");
+  Serial0.println("to continue.");
+
+  String command = "";
+
+  while (command != "ERASE W25Q32")
+  {
+    if (Serial0.available())
+    {
+      command = Serial0.readStringUntil('\n');
+      command.trim();
+
+      if (command != "ERASE W25Q32")
+      {
+        Serial0.println("Incorrect command.");
+        Serial0.println("Type ERASE W25Q32");
+      }
+    }
+
+    delay(10);
+  }
+
+  Serial0.println();
+  Serial0.println("Erase confirmed!");
+
+  // ======================================
+  // CHIP ERASE
+  // ======================================
+
+  if (!eraseEntireFlash())
+  {
+    Serial0.println("CHIP ERASE FAILED!");
+    while (true)
+    {
+      delay(1000);
+    }
+  }
+
+  // ======================================
+  // VERIFY
+  // ======================================
+
+  if (verifyEntireFlashErased())
+  {
+    Serial0.println();
+    Serial0.println("==================================");
+    Serial0.println(" W25Q32 READY!");
+    Serial0.println(" ALL 4 MiB ARE ERASED.");
+    Serial0.println("==================================");
+  }
+  else
+  {
+    Serial0.println();
+    Serial0.println("FLASH VERIFICATION FAILED!");
+  }
+}
+
+// ==========================================
+// 12. LOOP
+// ==========================================
+
+void loop()
+{
+  // Tidak ada operasi berulang.
+  delay(1000);
+}

@@ -1,0 +1,194 @@
+
+#include <Arduino.h>
+
+#define RS485_RX_PIN 6
+#define RS485_TX_PIN 7
+#define RS485_DE_RE 16
+
+HardwareSerial RS485(1);
+
+const uint32_t BAUD_RATES[] = {4800, 9600};
+const uint8_t SLAVE_MIN = 1;
+const uint8_t SLAVE_MAX = 10;
+
+uint16_t modbusCRC(uint8_t *data, uint8_t length) {
+  uint16_t crc = 0xFFFF;
+
+  for (uint8_t i = 0; i < length; i++) {
+    crc ^= data[i];
+
+    for (uint8_t j = 0; j < 8; j++) {
+      if (crc & 1) {
+        crc >>= 1;
+        crc ^= 0xA001;
+      } else {
+        crc >>= 1;
+      }
+    }
+  }
+
+  return crc;
+}
+
+bool readModbusResponse(
+  uint8_t *response,
+  uint8_t &length,
+  uint32_t timeoutMs = 120
+) {
+  length = 0;
+  uint32_t start = millis();
+  uint32_t lastByte = start;
+
+  while (millis() - start < timeoutMs) {
+    while (RS485.available()) {
+      if (length < 32) {
+        response[length++] = RS485.read();
+        lastByte = millis();
+      } else {
+        RS485.read();
+      }
+    }
+
+    if (length > 0 && millis() - lastByte > 12) {
+      return true;
+    }
+  }
+
+  return length > 0;
+}
+
+bool testModbus(
+  uint8_t slaveID,
+  uint8_t functionCode,
+  uint32_t baud
+) {
+  uint8_t request[8] = {
+    slaveID,
+    functionCode,
+    0x00, 0x00,  // Start address
+    0x00, 0x02,  // Read 2 registers
+    0x00, 0x00
+  };
+
+  uint16_t crc = modbusCRC(request, 6);
+  request[6] = crc & 0xFF;
+  request[7] = crc >> 8;
+
+  while (RS485.available()) {
+    RS485.read();
+  }
+
+  digitalWrite(RS485_DE_RE, HIGH);
+  delayMicroseconds(100);
+
+  RS485.write(request, sizeof(request));
+  RS485.flush();
+
+  delayMicroseconds(100);
+  digitalWrite(RS485_DE_RE, LOW);
+
+  uint8_t response[32];
+  uint8_t length = 0;
+
+  bool received = readModbusResponse(response, length);
+
+  if (!received || length < 5) {
+    return false;
+  }
+
+  uint16_t receivedCRC =
+    response[length - 2] |
+    ((uint16_t)response[length - 1] << 8);
+
+  uint16_t calculatedCRC =
+    modbusCRC(response, length - 2);
+
+  if (receivedCRC != calculatedCRC) {
+    return false;
+  }
+
+  if (response[0] != slaveID) {
+    return false;
+  }
+
+  if (response[1] != functionCode &&
+      response[1] != (functionCode | 0x80)) {
+    return false;
+  }
+
+  Serial0.println();
+  Serial0.println("================================");
+  Serial0.println("MODBUS RESPONSE FOUND!");
+
+  Serial0.print("Baud Rate   : ");
+  Serial0.println(baud);
+
+  Serial0.print("Slave ID    : ");
+  Serial0.println(slaveID);
+
+  Serial0.print("Function    : ");
+  Serial0.println(functionCode);
+
+  Serial0.print("Response    : ");
+
+  for (uint8_t i = 0; i < length; i++) {
+    if (response[i] < 0x10) Serial0.print("0");
+    Serial0.print(response[i], HEX);
+    Serial0.print(" ");
+  }
+
+  Serial0.println();
+
+  if (response[1] & 0x80) {
+    Serial0.print("Modbus Exception Code: ");
+    Serial0.println(response[2], HEX);
+  }
+
+  Serial0.println("================================");
+
+  return true;
+}
+
+void setup() {
+  Serial0.begin(115200);
+
+  pinMode(RS485_DE_RE, OUTPUT);
+  digitalWrite(RS485_DE_RE, LOW);
+
+  Serial0.println();
+  Serial0.println("SOIL SENSOR MODBUS SCANNER");
+  Serial0.println("--------------------------");
+
+  for (uint32_t baud : BAUD_RATES) {
+    RS485.end();
+    delay(100);
+
+    RS485.begin(
+      baud,
+      SERIAL_8N1,
+      RS485_RX_PIN,
+      RS485_TX_PIN
+    );
+
+    delay(100);
+
+    Serial0.print("Scanning baud rate: ");
+    Serial0.println(baud);
+
+    for (uint8_t id = SLAVE_MIN; id <= SLAVE_MAX; id++) {
+      for (uint8_t fc : {0x03, 0x04}) {
+        testModbus(id, fc, baud);
+        delay(50);
+      }
+    }
+  }
+
+  RS485.end();
+
+  Serial0.println();
+  Serial0.println("SCANNING FINISHED");
+}
+
+void loop() {
+  // Scanner berjalan satu kali saat boot.
+}

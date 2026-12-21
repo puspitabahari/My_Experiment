@@ -1,0 +1,218 @@
+
+#include <Arduino.h>
+#include <ModbusMaster.h>
+
+// ==========================================
+// 1. KONFIGURASI PIN ESP32-S3
+// ==========================================
+
+#define RS485_RX_PIN  6
+#define RS485_TX_PIN  7
+#define RS485_DE_RE   16
+
+// ==========================================
+// 2. KONFIGURASI MODBUS SENSOR
+// ==========================================
+
+#define MODBUS_SLAVE_ID  1
+#define MODBUS_BAUD      4800
+
+#define WIND_REGISTER   0x0000
+
+// ==========================================
+// 3. OBJEK KOMUNIKASI
+// ==========================================
+
+// UART1 untuk MAX3485
+HardwareSerial RS485Serial(1);
+
+// Objek Modbus Master
+ModbusMaster node;
+
+// ==========================================
+// 4. KONTROL ARAH MAX3485
+// ==========================================
+
+// HIGH = Transmit
+// LOW  = Receive
+
+void preTransmission()
+{
+  digitalWrite(RS485_DE_RE, HIGH);
+  delayMicroseconds(100);
+}
+
+void postTransmission()
+{
+  delayMicroseconds(100);
+  digitalWrite(RS485_DE_RE, LOW);
+}
+
+// ==========================================
+// 5. MENAMPILKAN ERROR MODBUS
+// ==========================================
+
+void printModbusError(uint8_t errorCode)
+{
+  Serial0.print("Error code: 0x");
+
+  if (errorCode < 0x10)
+  {
+    Serial0.print("0");
+  }
+
+  Serial0.println(errorCode, HEX);
+
+  switch (errorCode)
+  {
+    case 0xE0:
+      Serial0.println("Invalid slave ID");
+      break;
+
+    case 0xE1:
+      Serial0.println("Invalid function");
+      break;
+
+    case 0xE2:
+      Serial0.println("Response timed out");
+      Serial0.println("Sensor tidak memberikan respons.");
+      break;
+
+    case 0xE3:
+      Serial0.println("Invalid Modbus CRC");
+      break;
+
+    case 0x01:
+      Serial0.println("Illegal function");
+      break;
+
+    case 0x02:
+      Serial0.println("Illegal data address");
+      break;
+
+    case 0x03:
+      Serial0.println("Illegal data value");
+      break;
+
+    case 0x04:
+      Serial0.println("Slave device failure");
+      break;
+
+    default:
+      Serial0.println("Unknown Modbus error");
+      break;
+  }
+}
+
+// ==========================================
+// 6. SETUP
+// ==========================================
+
+void setup()
+{
+  // Serial Monitor melalui UART0
+  Serial0.begin(115200);
+
+  delay(1500);
+
+  Serial0.println();
+  Serial0.println("====================================");
+  Serial0.println("    WIND SPEED SENSOR TEST");
+  Serial0.println("    ESP32-S3 + MAX3485");
+  Serial0.println("====================================");
+
+  // Konfigurasi pin DE dan RE
+  pinMode(RS485_DE_RE, OUTPUT);
+
+  // Default MAX3485 dalam mode receive
+  digitalWrite(RS485_DE_RE, LOW);
+
+  // Inisialisasi UART1
+  RS485Serial.begin(
+    MODBUS_BAUD,
+    SERIAL_8N1,
+    RS485_RX_PIN,
+    RS485_TX_PIN
+  );
+
+  // Inisialisasi Modbus Master
+  node.begin(MODBUS_SLAVE_ID, RS485Serial);
+
+  // Callback kontrol arah MAX3485
+  node.preTransmission(preTransmission);
+  node.postTransmission(postTransmission);
+
+  Serial0.println("UART0 initialized");
+  Serial0.println("UART1 RS485 initialized");
+
+  Serial0.println();
+  Serial0.println("Modbus Configuration:");
+  Serial0.println("Slave ID  : 1");
+  Serial0.println("Baudrate  : 4800");
+  Serial0.println("Format    : 8N1");
+  Serial0.println("Function  : 03");
+  Serial0.println("Register  : 0x0000");
+
+  Serial0.println();
+  Serial0.println("Starting sensor reading...");
+
+  delay(1000);
+}
+
+// ==========================================
+// 7. LOOP
+// ==========================================
+
+void loop()
+{
+  Serial0.println();
+  Serial0.println("------------------------------------");
+  Serial0.println("Requesting wind speed data...");
+
+  // Membaca 1 Holding Register
+  uint8_t result = node.readHoldingRegisters(
+    WIND_REGISTER,
+    1
+  );
+
+  // ========================================
+  // JIKA BERHASIL
+  // ========================================
+
+  if (result == node.ku8MBSuccess)
+  {
+    uint16_t rawWindSpeed =
+      node.getResponseBuffer(0);
+
+    // Konversi raw data ke m/s
+    float windSpeed =
+      rawWindSpeed / 10.0f;
+
+    Serial0.println();
+    Serial0.println("MODBUS READ SUCCESS!");
+
+    Serial0.print("Raw data    : ");
+    Serial0.println(rawWindSpeed);
+
+    Serial0.print("Raw HEX     : 0x");
+    Serial0.println(rawWindSpeed, HEX);
+
+    Serial0.print("Wind speed  : ");
+    Serial0.print(windSpeed, 1);
+    Serial0.println(" m/s");
+  }
+
+  // ========================================
+  // JIKA GAGAL
+  // ========================================
+
+  else
+  {
+    Serial0.println();
+    Serial0.println("MODBUS READ FAILED!");
+
+    printModbusError(result);
+  }
+
+  delay(2000);
+}
